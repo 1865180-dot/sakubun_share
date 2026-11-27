@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>作文用紙アプリ</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+JP:wght@500&family=Zen+Kaku+Gothic+New:wght@700&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<style>
+/* VOICE: 何も言わない道具。紙とペンだけ
+   IDEA: 机に置かれた400字詰めの作文用紙
+   PICTURE: 作文用紙そのものを画面いっぱいに
+   COLOUR and TYPE: 紙の白・墨の黒・罫の朱／明朝
+   LAYOUT: 細い帯に名前とボタン、その下に用紙 */
+:root{color-scheme:light dark;--bg:light-dark(#e8e5e0,#15171a);--ink:light-dark(#1d1f22,#ecebe8);--muted:light-dark(#5c5f63,#a5a8ad);--shu:#c8442f;--ok:light-dark(#1f6f4a,#6fd0a0);--warn:light-dark(#b23a26,#ef7a63)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Zen Kaku Gothic New","Hiragino Sans","Yu Gothic",sans-serif;overflow-x:clip}
+.wrap{max-width:1400px;margin:0 auto;padding:14px max(3vw,12px) 40px;display:grid;gap:14px}
+.bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px}
+h1{font-size:20px;margin:0;letter-spacing:.06em}
+.count{font-size:15px;color:var(--muted);margin-right:auto}
+.count b{font-size:24px;color:var(--ink);font-variant-numeric:tabular-nums}
+.act{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+#status{font-size:14px;color:var(--muted)}#status[data-s=ok]{color:var(--ok)}#status[data-s=warn]{color:var(--warn)}
+button{font:inherit;font-weight:700;font-size:17px;min-height:46px;padding:10px 22px;border:0;border-radius:10px;background:var(--shu);color:#fff;cursor:pointer}
+button:hover{filter:brightness(1.08)}button:disabled{opacity:.6;cursor:wait}
+button:focus-visible{outline:3px solid var(--shu);outline-offset:2px}
+#pages{position:relative}
+#sheets{display:grid;gap:24px}
+.sheet{display:block;width:100%;aspect-ratio:1556/1100;background:#fff;border-radius:4px;cursor:text;box-shadow:0 1px 2px rgba(0,0,0,.12),0 8px 24px rgba(0,0,0,.12)}
+#caret{position:absolute;height:3px;background:#1565d8;border-radius:2px;pointer-events:none;z-index:3;display:none;animation:blink 1.06s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+#body{position:absolute;z-index:2;left:0;top:0;width:20px;height:20px;padding:0;border:0;margin:0;resize:none;overflow:hidden;white-space:pre;
+background:transparent;color:transparent;-webkit-text-fill-color:transparent;caret-color:transparent;outline:none;font-size:16px;line-height:1}
+#body::selection{background:transparent}
+@media(prefers-reduced-motion:reduce){#caret{animation:none}}
+</style>
+</head>
+<body>
+<main class="wrap">
+  <div class="bar">
+    <h1>作文用紙アプリ</h1>
+    <div class="count"><b id="count">0</b> 字</div>
+    <div class="act"><span id="status" role="status"></span><button id="pdf" type="button">PDFをダウンロード</button></div>
+  </div>
+  <div id="pages">
+    <div id="sheets"></div>
+    <div id="caret"></div>
+    <textarea id="body" spellcheck="false" autocomplete="off" aria-label="作文"></textarea>
+  </div>
+</main>
+<script>
+{
+const W=1556,H=1100,S=48,G=14,CW=S+G,HB=72,ROWS=20,COLS=20,GW=COLS*CW+HB,X0=(W-GW)/2,Y0=70;
+const LINE='#cf4a32',INK='#1b1b1b',BLUE='#1565d8';
+const FAM='"Noto Serif JP","Hiragino Mincho ProN","Yu Mincho",serif';
+const KEY='sakubun-yoshi-v1';
+const $=id=>document.getElementById(id);
+const ta=$('body'),sheets=$('sheets'),caret=$('caret');
+const SMALL=new Set([...'ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ']);
+const ROT=new Set([...'「」『』（）【】〈〉《》［］｛｝ー－—―〜～…‥＝：；']);
+const PUNCT={'。':'。','、':'、','．':'。','，':'、'};
+
+function colRight(i){return i<10?X0+GW-i*CW:X0+GW-10*CW-HB-(i-10)*CW}
+function tokens(str){
+  const out=[];let i=0;
+  while(i<str.length){
+    const ch=String.fromCodePoint(str.codePointAt(i));let c=ch;
+    const n=ch.charCodeAt(0);
+    if(ch.length===1&&n>0x20&&n<0x7f)c=String.fromCharCode(n+0xFEE0);
+    out.push({sp:ch===' '||ch==='　'||ch==='\t',c,i,len:ch.length});i+=ch.length;
+  }
+  return out;
+}
+/* 1字＝1マス。Enterで次の行へ */
+function layout(text){
+  const cols=[],pos=[],info=[],rix=[];let col,row=0,ci=-1,off=0;
+  const nc=()=>{col=Array(ROWS).fill(null);cols.push(col);ci=cols.length-1;info[ci]={first:null,end:null};rix[ci]=Array(ROWS).fill(null);row=0};
+  for(const line of text.split('\n')){
+    nc();info[ci].end=off;
+    for(const t0 of tokens(line)){
+      if(row>=ROWS)nc();
+      const i=t0.i+off;
+      col[row]=t0;rix[ci][row]=i;
+      for(let q=0;q<t0.len;q++)pos[i+q]={c:ci,r:row};
+      if(info[ci].first==null)info[ci].first=i;info[ci].end=i+t0.len;
+      row++;
+    }
+    off+=line.length;pos[off]={c:ci,r:row};off++;
+  }
+  return {cols,pos,info,rix,len:text.length};
+}
+function idxAt(L,col,rowF){
+  if(col>=L.cols.length)return L.len;
+  const r=Math.max(0,Math.min(ROWS-1,Math.floor(rowF))),R=L.rix[col],inf=L.info[col];
+  const end=inf.end!=null?inf.end:L.len;
+  if(R[r]!=null){if(rowF-r>.5)return R[r+1]!=null?R[r+1]:end;return R[r]}
+  for(let k=0;k<r;k++)if(R[k]!=null)return end;
+  return inf.first!=null?inf.first:end;
+}
+
+function glyph(ctx,c,x,y,size,rot){
+  ctx.save();ctx.translate(x,y);if(rot)ctx.rotate(Math.PI/2);
+  ctx.font=`500 ${size}px ${FAM}`;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(c,0,size*.04);ctx.restore();
+}
+function mark(ctx,c,x,y){
+  ctx.save();ctx.lineCap='round';ctx.lineWidth=S*.05;ctx.beginPath();
+  if(c==='。')ctx.arc(x,y,S*.1,0,Math.PI*2);
+  else{ctx.moveTo(x-S*.06,y-S*.08);ctx.quadraticCurveTo(x+S*.03,y-S*.01,x+S*.07,y+S*.09)}
+  ctx.stroke();ctx.restore();
+}
+function drawTok(ctx,t,x,y){
+  if(t.sp)return;
+  const c=t.c;
+  if(PUNCT[c])return mark(ctx,PUNCT[c],x+S*.24,y-S*.24);
+  if(SMALL.has(c))return glyph(ctx,c,x+S*.1,y-S*.1,S*.74,false);
+  glyph(ctx,c,x,y,S*.74,ROT.has(c));
+}
+function cellsOf(L,a,b,p){
+  const out=[];
+  for(let i=a;i<b;i++){const q=L.pos[i];if(q&&q.r<ROWS&&Math.floor(q.c/COLS)===p)out.push(q)}
+  return out;
+}
+function drawPage(ctx,L,p,total,o){
+  ctx.fillStyle='#fff';ctx.fillRect(0,0,W,H);
+  if(o.sel){ctx.fillStyle='rgba(21,101,216,.18)';for(const q of cellsOf(L,o.sel[0],o.sel[1],p))ctx.fillRect(colRight(q.c%COLS)-S,Y0+q.r*S,S,S)}
+  ctx.strokeStyle=LINE;ctx.lineWidth=1.2;
+  for(let i=0;i<COLS;i++){
+    const r=colRight(i);ctx.beginPath();
+    ctx.moveTo(r,Y0);ctx.lineTo(r,Y0+ROWS*S);ctx.moveTo(r-S,Y0);ctx.lineTo(r-S,Y0+ROWS*S);
+    for(let k=1;k<ROWS;k++){ctx.moveTo(r-S,Y0+k*S);ctx.lineTo(r,Y0+k*S)}
+    ctx.stroke();
+  }
+  const hl=X0+GW-10*CW-HB,hc=hl+HB/2;
+  ctx.strokeRect(hl,Y0,HB,ROWS*S);
+  ctx.lineWidth=3;ctx.strokeRect(X0,Y0,GW,ROWS*S);
+  ctx.fillStyle=LINE;
+  ctx.beginPath();ctx.moveTo(hl+14,Y0+130);ctx.lineTo(hl+HB-14,Y0+130);ctx.lineTo(hc,Y0+152);ctx.closePath();ctx.fill();
+  ctx.beginPath();ctx.moveTo(hl+14,Y0+ROWS*S-130);ctx.lineTo(hl+HB-14,Y0+ROWS*S-130);ctx.lineTo(hc,Y0+ROWS*S-152);ctx.closePath();ctx.fill();
+  ctx.font=`500 22px ${FAM}`;ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText(String(p+1),hc,Y0+ROWS*S/2);
+  ctx.fillStyle='#8a8a8a';ctx.font='18px "Zen Kaku Gothic New",sans-serif';ctx.textBaseline='alphabetic';
+  ctx.textAlign='left';ctx.fillText('20×20',X0,Y0+ROWS*S+48);
+  ctx.textAlign='right';ctx.fillText(`${p+1} / ${total}`,X0+GW,Y0+ROWS*S+48);
+  ctx.fillStyle=ctx.strokeStyle=INK;
+  for(let c=0;c<COLS;c++){
+    const col=L.cols[p*COLS+c];if(!col)continue;
+    const x=colRight(c)-S/2;
+    col.forEach((t,r)=>{if(t)drawTok(ctx,t,x,Y0+r*S+S/2)});
+  }
+  if(o.comp){
+    ctx.strokeStyle=BLUE;ctx.lineWidth=2.5;
+    for(const q of cellsOf(L,o.comp[0],o.comp[1],p)){const x=colRight(q.c%COLS)-3;ctx.beginPath();ctx.moveTo(x,Y0+q.r*S+3);ctx.lineTo(x,Y0+q.r*S+S-3);ctx.stroke()}
+  }
+}
+
+function caretIdx(){return ta.selectionDirection==='backward'?ta.selectionStart:ta.selectionEnd}
+let L=null,comp=null,raf=0,lastCaret=-1;
+function schedule(){if(!raf)raf=requestAnimationFrame(()=>{raf=0;render()})}
+function render(){
+  L=layout(ta.value);
+  const total=Math.max(1,Math.ceil(L.cols.length/COLS));
+  while(sheets.children.length<total){const cv=document.createElement('canvas');cv.className='sheet';sheets.append(cv)}
+  while(sheets.children.length>total)sheets.lastChild.remove();
+  const focused=document.activeElement===ta;
+  const o={sel:focused&&ta.selectionStart!==ta.selectionEnd?[ta.selectionStart,ta.selectionEnd]:null,comp};
+  const dpr=Math.min(2,window.devicePixelRatio||1);
+  [...sheets.children].forEach((cv,p)=>{
+    const w=Math.max(300,cv.clientWidth||sheets.clientWidth||800);
+    if(cv.width!==Math.round(w*dpr)){cv.width=Math.round(w*dpr);cv.height=Math.round(w*dpr*H/W)}
+    const ctx=cv.getContext('2d'),k=cv.width/W;ctx.setTransform(k,0,0,k,0,0);
+    drawPage(ctx,L,p,total,o);
+    cv.setAttribute('aria-label',`作文用紙 ${p+1}枚目`);
+  });
+  placeCaret(focused);
+  $('count').textContent=Array.from(ta.value.replace(/\s/g,'')).length;
+  fontCheck();
+}
+function placeCaret(focused){
+  const i=caretIdx(),q=L.pos[i]||{c:L.cols.length-1,r:0};
+  const cv=sheets.children[Math.floor(q.c/COLS)];if(!cv)return;
+  const k=cv.clientWidth/W;
+  const x=cv.offsetLeft+(colRight(q.c%COLS)-S)*k,y=cv.offsetTop+(Y0+q.r*S)*k;
+  Object.assign(caret.style,{left:(x-3*k)+'px',top:(y-1.5)+'px',width:(S+6)*k+'px',display:focused?'block':'none'});
+  Object.assign(ta.style,{left:x+'px',top:y+'px',width:S*k+'px',height:S*k+'px'});
+  if(focused&&i!==lastCaret)caret.scrollIntoView({block:'nearest',inline:'nearest'});
+  lastCaret=i;
+}
+const seen=new Set();
+function fontCheck(){
+  const fresh=[];
+  for(const t of tokens(ta.value))if(!seen.has(t.c)){seen.add(t.c);fresh.push(t.c)}
+  if(fresh.length&&document.fonts)document.fonts.load(`500 40px "Noto Serif JP"`,fresh.join('')).then(schedule).catch(()=>{});
+}
+let saveT;
+function save(){clearTimeout(saveT);saveT=setTimeout(()=>{try{localStorage.setItem(KEY,ta.value)}catch(e){}},300)}
+
+sheets.addEventListener('click',e=>{
+  const cv=e.target.closest('canvas');if(!cv||!L)return;
+  const page=[...sheets.children].indexOf(cv);
+  const rect=cv.getBoundingClientRect(),k=rect.width/W;
+  const lx=(e.clientX-rect.left)/k,ly=(e.clientY-rect.top)/k;
+  let lc=-1;
+  for(let i=0;i<COLS;i++){const r=colRight(i);if(lx<=r+1&&lx>=r-CW){lc=i;break}}
+  const idx=lc<0?ta.value.length:idxAt(L,page*COLS+lc,Math.max(0,Math.min(ROWS-.01,(ly-Y0)/S)));
+  ta.focus({preventScroll:true});ta.setSelectionRange(idx,idx);schedule();
+});
+ta.addEventListener('keydown',e=>{
+  if(e.isComposing||e.keyCode===229||!L)return;
+  const key=e.key;
+  if(!['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(key)||e.altKey||e.metaKey||e.ctrlKey)return;
+  e.preventDefault();
+  const v=ta.value,cur=caretIdx();let i=cur;
+  if(key==='ArrowDown'){if(i<v.length)i+=v.codePointAt(i)>0xffff?2:1}
+  else if(key==='ArrowUp'){if(i>0){i--;if(i>0&&/[\uDC00-\uDFFF]/.test(v[i]))i--}}
+  else{
+    const q=L.pos[cur]||{c:0,r:0},nc=q.c+(key==='ArrowLeft'?1:-1);
+    if(nc>=0)i=idxAt(L,nc,Math.min(q.r,ROWS-1)+.25);
+  }
+  if(e.shiftKey){
+    const anchor=ta.selectionDirection==='backward'?ta.selectionEnd:ta.selectionStart;
+    const a=ta.selectionStart===ta.selectionEnd?cur:anchor;
+    if(i<a)ta.setSelectionRange(i,a,'backward');else ta.setSelectionRange(a,i,'forward');
+  }else ta.setSelectionRange(i,i);
+  schedule();
+});
+ta.addEventListener('compositionstart',()=>{comp=[ta.selectionStart,ta.selectionStart]});
+ta.addEventListener('compositionupdate',e=>{if(comp)comp=[comp[0],comp[0]+(e.data||'').length];schedule()});
+ta.addEventListener('compositionend',()=>{comp=null;schedule()});
+ta.addEventListener('input',()=>{schedule();save()});
+for(const ev of ['keyup','select','focus','blur','mouseup'])ta.addEventListener(ev,schedule);
+document.addEventListener('selectionchange',()=>{if(document.activeElement===ta)schedule()});
+const ro=new ResizeObserver(schedule);ro.observe(sheets);
+
+const st=$('status');
+function status(msg,s){st.textContent=msg;st.dataset.s=s||''}
+function fileName(){
+  const first=ta.value.split('\n').map(x=>x.replace(/[\\/:*?"<>|\s　]+/g,'')).find(Boolean)||'';
+  return '作文'+(first?'_'+Array.from(first).slice(0,20).join(''):'')+'.pdf';
+}
+let dl=null;
+try{if(window.claude&&window.claude.use)window.claude.use('downloads').then(x=>{dl=x}).catch(()=>{})}catch(e){}
+const btn=$('pdf');
+btn.addEventListener('click',async()=>{
+  const J=window.jspdf&&window.jspdf.jsPDF;
+  if(!J){status('PDFを作れませんでした。ページを開き直してください。','warn');return}
+  btn.disabled=true;status('作成中…');
+  try{
+    try{await document.fonts.load(`500 40px "Noto Serif JP"`,[...new Set(tokens(ta.value).map(t=>t.c))].join('')||'あ')}catch(e){}
+    const P=layout(ta.value),total=Math.max(1,Math.ceil(P.cols.length/COLS));
+    const doc=new J({orientation:'landscape',unit:'mm',format:'a4'});
+    const cv=document.createElement('canvas');cv.width=W*2;cv.height=H*2;
+    const ctx=cv.getContext('2d');
+    for(let p=0;p<total;p++){
+      if(p)doc.addPage('a4','landscape');
+      ctx.setTransform(2,0,0,2,0,0);drawPage(ctx,P,p,total,{});
+      doc.addImage(cv.toDataURL('image/jpeg',0.92),'JPEG',0,0,297,210);
+    }
+    const blob=doc.output('blob'),name=fileName();
+    if(!dl&&window.claude&&window.claude.use){try{dl=await window.claude.use('downloads')}catch(e){}}
+    if(dl)await dl.save({filename:name,data:blob});
+    else{
+      const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;
+      document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+    }
+    status('ダウンロードしました','ok');
+  }catch(e){
+    status(e&&e.code==='declined'?'キャンセルしました':'ダウンロードできませんでした','warn');
+  }finally{btn.disabled=false}
+});
+
+try{ta.value=localStorage.getItem(KEY)||''}catch(e){}
+ta.setSelectionRange(ta.value.length,ta.value.length);
+render();
+ta.focus({preventScroll:true});schedule();
+if(document.fonts&&document.fonts.ready)document.fonts.ready.then(schedule);
+}
+</script>
+</body>
+</html>
